@@ -284,6 +284,14 @@ describe("parseInputs", () => {
     assert.equal(parseInputs(makeEnv({ owner: "Coder" })).owner, "Coder");
     assert.equal(parseInputs(makeEnv({ owner: "other-org", "allow-other-owner": "true" })).owner, "other-org");
   });
+  it("takes an enterprise instead of an owner, and no repositories with it", () => {
+    const inputs = parseInputs(makeEnv({ enterprise: "coder-inc", owner: "other-org", repositories: "" }));
+    assert.equal(inputs.enterprise, "coder-inc");
+    assert.equal(inputs.owner, null);
+    assert.equal(inputs.repositories, null);
+    assert.throws(() => parseInputs(makeEnv({ enterprise: "coder-inc" })), /repositories must be empty/);
+    assert.throws(() => parseInputs(makeEnv({ enterprise: "Coder Inc", repositories: "" })), /enterprise slug/);
+  });
 });
 
 describe("workflow commands", () => {
@@ -498,6 +506,37 @@ describe("run", () => {
     const env = makeEnv();
     delete env.ACTIONS_ID_TOKEN_REQUEST_URL;
     await assert.rejects(run({ env, fetchFn: fakeServices().fetchFn, log: quiet }), /id-token: write/);
+  });
+
+  it("mints a token for an enterprise installation, without repositories", async () => {
+    const env = makeEnv({
+      enterprise: "coder-inc",
+      repositories: "",
+      permissions: "enterprise_organization_installations: write",
+    });
+    const svc = fakeServices({
+      "GET https://api.github.com/enterprises/coder-inc/installation": () =>
+        json(200, installation({ account: { slug: "coder-inc" } })),
+    });
+    await runWith(env, svc);
+    assert.ok(!svc.calls.some((c) => c.url.includes("/orgs/") || c.url.includes("/users/")));
+    const create = svc.calls.find((c) => c.url.endsWith("/access_tokens"));
+    assert.deepEqual(create.body, { permissions: { enterprise_organization_installations: "write" } });
+    assert.equal(readFileCommands(env.GITHUB_OUTPUT)["installation-id"], "42");
+  });
+
+  it("refuses an enterprise installation on another enterprise, and a missing one", async () => {
+    const env = () => makeEnv({ enterprise: "coder-inc", repositories: "" });
+    const other = fakeServices({
+      "GET https://api.github.com/enterprises/coder-inc/installation": () =>
+        json(200, installation({ account: { slug: "someone-else", login: "coder-inc" } })),
+    });
+    await assert.rejects(runWith(env(), other), /not on enterprise coder-inc/);
+    assert.ok(!other.calls.some((c) => c.url.endsWith("/access_tokens")));
+    const missing = fakeServices({
+      "GET https://api.github.com/enterprises/coder-inc/installation": () => json(404, {}),
+    });
+    await assert.rejects(runWith(env(), missing), /not installed on enterprise coder-inc/);
   });
 
   it("does not save state when revocation is skipped", async () => {

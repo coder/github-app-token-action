@@ -14,6 +14,7 @@ const PROVIDER_RE =
 const SERVICE_ACCOUNT_RE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com$/;
 const CLIENT_ID_RE = /^(Iv[0-9A-Za-z.]{4,40}|[1-9][0-9]{0,15})$/;
 const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const ENTERPRISE_RE = /^[a-z0-9](?:[a-z0-9-]{0,99})$/;
 const REPO_RE = /^[A-Za-z0-9._-]{1,100}$/;
 const PERMISSION_NAME_RE = /^[a-z][a-z_]{1,63}$/;
 const PERMISSION_LEVELS = new Set(["read", "write", "admin"]);
@@ -122,9 +123,23 @@ export function parseInputs(env) {
     throw new InputError("service-account must be a service account email");
   }
 
+  // An enterprise installation has no repositories, and owner is ignored: its default is the
+  // repository owner, so it cannot tell whether a caller set it.
+  const enterprise = getInput(env, "enterprise");
+  if (enterprise !== "") {
+    if (!ENTERPRISE_RE.test(enterprise)) {
+      throw new InputError("enterprise must be an enterprise slug (github.com/enterprises/<slug>)");
+    }
+    if (getInput(env, "repositories") !== "") {
+      throw new InputError("repositories must be empty with enterprise: an enterprise installation has no repositories");
+    }
+  }
+
   const owner = getInput(env, "owner");
-  if (!OWNER_RE.test(owner)) throw new InputError("owner must be a GitHub organization or user");
-  if (!parseBoolean(getInput(env, "allow-other-owner"), "allow-other-owner")) {
+  if (enterprise === "" && !OWNER_RE.test(owner)) {
+    throw new InputError("owner must be a GitHub organization or user");
+  }
+  if (enterprise === "" && !parseBoolean(getInput(env, "allow-other-owner"), "allow-other-owner")) {
     const own = env.GITHUB_REPOSITORY_OWNER ?? "";
     if (owner.toLowerCase() !== own.toLowerCase()) {
       throw new InputError(
@@ -147,8 +162,9 @@ export function parseInputs(env) {
     kmsKey,
     provider,
     serviceAccount: serviceAccount || null,
-    owner,
-    repositories: parseRepositories(getInput(env, "repositories")),
+    owner: enterprise === "" ? owner : null,
+    enterprise: enterprise || null,
+    repositories: enterprise === "" ? parseRepositories(getInput(env, "repositories")) : null,
     permissions: parsePermissions(getInput(env, "permissions")),
     skipRevoke: parseBoolean(getInput(env, "skip-token-revoke"), "skip-token-revoke"),
     apiUrl,
@@ -455,42 +471,52 @@ function githubHeaders(auth) {
   };
 }
 
-// The installation must be this App's, on the requested owner: its id goes into the minting URL
-// and its slug into the log and outputs.
-export function checkInstallation(installation, { owner, clientId }) {
+// Where the token is minted, for messages: an organization or user, or an enterprise.
+function targetName({ owner, enterprise }) {
+  return enterprise ? `enterprise ${enterprise}` : owner;
+}
+
+// The installation must be this App's, on the requested owner or enterprise: its id goes into the
+// minting URL and its slug into the log and outputs.
+export function checkInstallation(installation, { owner, enterprise, clientId }) {
   if (!Number.isSafeInteger(installation?.id) || installation.id <= 0) {
     throw new Error("GitHub: the installation has no valid id");
   }
   if (typeof installation.app_slug !== "string" || !APP_SLUG_RE.test(installation.app_slug)) {
     throw new Error("GitHub: the installation has no valid app_slug");
   }
-  const login = installation.account?.login;
-  if (typeof login !== "string" || login.toLowerCase() !== owner.toLowerCase()) {
-    throw new Error(`GitHub: the installation is not on ${owner}`);
+  const target = targetName({ owner, enterprise });
+  // An enterprise account has a slug and no login.
+  const account = enterprise ? installation.account?.slug : installation.account?.login;
+  const want = enterprise ?? owner;
+  if (typeof account !== "string" || account.toLowerCase() !== want.toLowerCase()) {
+    throw new Error(`GitHub: the installation is not on ${target}`);
   }
   const sameApp = /^[0-9]+$/.test(clientId)
     ? installation.app_id === Number(clientId)
     : installation.client_id === clientId;
-  if (!sameApp) throw new Error(`GitHub: the installation on ${owner} belongs to another App`);
+  if (!sameApp) throw new Error(`GitHub: the installation on ${target} belongs to another App`);
   return installation;
 }
 
-export async function findInstallation({ fetchFn, apiUrl, jwt, owner, clientId, opts }) {
-  const what = `Finding the installation on ${owner}`;
-  for (const kind of ["orgs", "users"]) {
+export async function findInstallation({ fetchFn, apiUrl, jwt, owner, enterprise, clientId, opts }) {
+  const target = targetName({ owner, enterprise });
+  const what = `Finding the installation on ${target}`;
+  const paths = enterprise ? [`enterprises/${enterprise}`] : [`orgs/${owner}`, `users/${owner}`];
+  for (const path of paths) {
     const res = await request(
       fetchFn,
       what,
-      `${apiUrl}/${kind}/${owner}/installation`,
+      `${apiUrl}/${path}/installation`,
       { headers: githubHeaders(`Bearer ${jwt}`) },
       opts,
     );
     const text = await res.text();
     if (res.status === 404) continue;
     if (!res.ok) throw new HttpError(what, res.status, errorDetail(text));
-    return checkInstallation(parseJson(what, text), { owner, clientId });
+    return checkInstallation(parseJson(what, text), { owner, enterprise, clientId });
   }
-  throw new Error(`the App is not installed on ${owner}`);
+  throw new Error(`the App is not installed on ${target}`);
 }
 
 // The token must not grant more than was asked: no permission that was not requested (every
@@ -606,6 +632,7 @@ export async function run({ env, fetchFn = fetch, now = () => Date.now(), log = 
     apiUrl: inputs.apiUrl,
     jwt,
     owner: inputs.owner,
+    enterprise: inputs.enterprise,
     clientId: inputs.clientId,
     opts,
   });
@@ -626,12 +653,16 @@ export async function run({ env, fetchFn = fetch, now = () => Date.now(), log = 
       saveState(env, "token", created.token);
       saveState(env, "api_url", inputs.apiUrl);
     }
-    const scope = inputs.repositories ? inputs.repositories.join(", ") : "all repositories";
+    const scope = inputs.enterprise
+      ? "none (enterprise installation)"
+      : inputs.repositories
+        ? inputs.repositories.join(", ")
+        : "all repositories";
     const perms = Object.entries(inputs.permissions)
       .map(([k, v]) => `${k}: ${v}`)
       .join(", ");
     log(
-      `Created a token for ${installation.app_slug} on ${inputs.owner} (installation ${installation.id}), ` +
+      `Created a token for ${installation.app_slug} on ${targetName(inputs)} (installation ${installation.id}), ` +
         `expiring ${created.expires_at}. Repositories: ${scope}. Permissions: ${perms}.`,
     );
     setOutput(env, "token", created.token);

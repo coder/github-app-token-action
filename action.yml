@@ -38,11 +38,21 @@ inputs:
       installation of the App.
     required: false
     default: "false"
+  enterprise:
+    description: >-
+      Slug of the enterprise (github.com/enterprises/<slug>) to mint a token for the App's
+      installation on that enterprise, instead of on owner. owner is then ignored, and
+      repositories must be empty: an enterprise installation has no repositories. Never pass
+      this through from an untrusted caller.
+    required: false
+    default: ""
   repositories:
     description: >-
       Repository names (without the owner) the token may access, separated by commas or
-      newlines. Use "*" for every repository the installation can access.
-    required: true
+      newlines. Use "*" for every repository the installation can access. Required unless
+      enterprise is set.
+    required: false
+    default: ""
   permissions:
     description: >-
       Permissions for the token, one "name: level" per line or comma-separated, using the

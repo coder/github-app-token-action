@@ -40,10 +40,11 @@ jobs:
 | `client-id` | yes | The App's client ID (or numeric App ID). |
 | `kms-key` | yes | `projects/P/locations/L/keyRings/R/cryptoKeys/K`, optionally with `/cryptoKeyVersions/N`. Without a version, the highest-numbered `ENABLED` RS256 version is used (needs `cloudkms.cryptoKeyVersions.list`). |
 | `workload-identity-provider` | yes | `projects/NUMBER/locations/global/workloadIdentityPools/POOL/providers/PROVIDER` |
-| `repositories` | yes | Repository names without the owner, comma- or newline-separated, or `*` for every repository the installation can access. |
+| `repositories` | yes, unless `enterprise` | Repository names without the owner, comma- or newline-separated, or `*` for every repository the installation can access. |
 | `permissions` | yes | `name: level` per line or comma-separated, with REST API names: `contents: write`, `pull_requests: read`, `organization_administration: write`. |
 | `owner` | no | Defaults to the repository owner. Another owner needs `allow-other-owner: true`. |
 | `allow-other-owner` | no | `true` to mint a token for an installation on another organization or user. |
+| `enterprise` | no | An enterprise slug, to mint a token for the App's installation on that enterprise (for enterprise permissions such as `enterprise_organization_installations`). `owner` is then ignored and `repositories` must be empty: an enterprise installation has no repositories. |
 | `service-account` | no | Impersonate this service account instead of calling KMS as the federated identity. |
 | `skip-token-revoke` | no | `true` keeps the token valid after the job, until it expires (one hour). It still cannot be handed to another job: the runner drops masked values from job outputs. |
 | `github-api-url` | no | Defaults to `github.api_url`. Must equal the run's `GITHUB_API_URL` unless `allow-custom-api-url: true`. |
@@ -100,10 +101,11 @@ what one job asks for. So:
   action, can request an OIDC token for the provider and do the same exchange. Do not give it to
   jobs that run untrusted code: never in `pull_request_target` workflows that check out the pull
   request, and not in jobs that run third-party actions you have not pinned and reviewed.
-- **`owner` and `github-api-url` are as sensitive as the key.** The App JWT, which can mint
+- **`owner`, `enterprise` and `github-api-url` are as sensitive as the key.** The App JWT, which can mint
   tokens for every installation, is sent to `github-api-url`. By default the action only sends it
   to the run's own GitHub API and only mints for the repository's own owner;
-  `allow-custom-api-url` and `allow-other-owner` turn those checks off. In a reusable workflow,
+  `allow-custom-api-url` and `allow-other-owner` turn those checks off; `enterprise` mints for
+  an enterprise, which is never the repository's owner. In a reusable workflow,
   never pass these inputs through from the caller.
 - Pin this action by commit SHA. Tags are created only by the security team; `@main` is not
   supported.
@@ -113,7 +115,7 @@ What the action itself does:
 - Masks the OIDC token, the Google access token, the JWT and the installation token as soon as
   it has each one, and refuses a credential the runner could not mask. Nothing a server sends can
   start a workflow command in the log.
-- Refuses an installation that is not this App's or not on `owner`, and a token that grants a
+- Refuses an installation that is not this App's or not on `owner` (or `enterprise`), and a token that grants a
   permission or repository that was not requested. A refused token is revoked.
 - Sends the JWT only to `github-api-url` and refuses redirects. Minting is never retried, so a
   lost response cannot leave a token behind.
